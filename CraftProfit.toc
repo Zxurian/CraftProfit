@@ -25,6 +25,7 @@ Shopping.lua
 Trainer.lua
 Legacy.lua
 Unlearned.lua
+CraftChain.lua
 Options.lua
 Demo.lua
 Changelog.lua

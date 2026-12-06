@@ -803,7 +803,6 @@ local function LayoutPanel(p)
 		p.Net:ClearAllPoints()
 		p.Net:SetPoint("RIGHT", p.ShopButton, "LEFT", -8, 0)
 		p.SortCheck:Hide()
-		p.CraftCheck:Hide()
 		p.VendorCheck:Hide()
 		p.cpStatsShown = 0
 		return
@@ -840,7 +839,6 @@ local function LayoutPanel(p)
 	p.Net:SetPoint("TOPRIGHT", 0, y - 5)
 
 	p.SortCheck:SetShown(showChecks)
-	p.CraftCheck:SetShown(showChecks)
 	p.VendorCheck:SetShown(showChecks)
 	p.cpStatsShown = nStats
 end
@@ -870,11 +868,16 @@ local function CreatePanel(form)
 
 	-- Scan age (and the source when it is not our own scan) on the header's right side. Anchored to
 	-- both the title and the right edge so it clips instead of overlapping the title when narrow.
-	-- "Shop": adds this recipe (times Blizzard's craft count) to the AH shopping list (Shopping.lua).
+	-- "Add to S-List": adds this recipe (times Blizzard's craft count) to the AH shopping list (Shopping.lua).
 	p.ShopButton = CreateFrame("Button", nil, p, "UIPanelButtonTemplate")
-	p.ShopButton:SetSize(44, 18)
+	p.ShopButton:SetSize(88, 18)
 	p.ShopButton:SetPoint("TOPRIGHT", p, "TOPRIGHT", 0, 0)
-	p.ShopButton:SetText("Shop")
+	p.ShopButton:SetText("Add to S-List")
+	do -- fit the label
+		local fs = p.ShopButton:GetFontString()
+		local w = fs and fs:GetStringWidth()
+		if w and w > 0 then p.ShopButton:SetWidth(math.ceil(w) + 20) end
+	end
 	if p.ShopButton.RegisterForClicks then p.ShopButton:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
 	p.ShopButton:SetScript("OnClick", function(self, button) UI:ShopClicked(self, button) end)
 	p.ShopButton:SetScript("OnEnter", function(self) UI:ShopTooltip(self) end)
@@ -924,28 +927,12 @@ local function CreatePanel(form)
 	end
 	p.SortCheck = Checkbox("Sort by profit", function(checked) UI:SetSortByProfit(checked) end)
 	p.SortCheck:SetPoint("BOTTOMLEFT", -4, -2) -- the checkbox art has ~4px padding: line the box up with the text
-	p.CraftCheck = Checkbox("Craft reagents", function(checked) CP:SetSetting("craftIntermediates", checked) end)
-	if p.SortCheck.label then
-		p.CraftCheck:SetPoint("LEFT", p.SortCheck.label, "RIGHT", 10, 0)
-	else
-		p.CraftCheck:SetPoint("LEFT", p.SortCheck, "RIGHT", 100, 0)
-	end
-	p.CraftCheck:SetScript("OnEnter", function(self)
-		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-		GameTooltip:AddLine("Craft reagents I can make")
-		GameTooltip:AddLine("Reagents you have a learned recipe for (e.g. Bolt of Woolen Cloth) are priced at their own craft cost instead of the auction price.", 1, 1, 1, true)
-		local n = 0
-		for _ in pairs(CP.crafts or {}) do n = n + 1 end
-		GameTooltip:AddLine(string.format("%d craftable items known this session. Open each profession once to register its recipes.", n), 0.6, 0.6, 0.6, true)
-		GameTooltip:Show()
-	end)
-	p.CraftCheck:SetScript("OnLeave", GameTooltip_Hide)
 	-- Switches the whole recipe list (tags, sort, this panel) between AH net and vendor net.
 	p.VendorCheck = Checkbox("Vendor net", function(checked) CP:SetSetting("netBasis", checked and "vendor" or "ah") end)
-	if p.CraftCheck.label then
-		p.VendorCheck:SetPoint("LEFT", p.CraftCheck.label, "RIGHT", 10, 0)
+	if p.SortCheck.label then
+		p.VendorCheck:SetPoint("LEFT", p.SortCheck.label, "RIGHT", 10, 0)
 	else
-		p.VendorCheck:SetPoint("LEFT", p.CraftCheck, "RIGHT", 100, 0)
+		p.VendorCheck:SetPoint("LEFT", p.SortCheck, "RIGHT", 100, 0)
 	end
 	p.VendorCheck:SetScript("OnEnter", function(self)
 		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -1038,7 +1025,7 @@ local function CreatePanel(form)
 	return p
 end
 
--- How many crafts "Shop" adds: Blizzard's craft-count box under the recipe, at least 1.
+-- How many crafts "Add to S-List" adds: Blizzard's craft-count box under the recipe, at least 1.
 local function CraftCount()
 	local page = ProfessionsFrame and ProfessionsFrame.CraftingPage
 	local box = page and page.CreateMultipleInputBox
@@ -1132,6 +1119,13 @@ function UI:UpdateDetail(form, recipeInfo)
 		p:Hide()
 		return
 	end
+	-- the Craft Chain tab (CraftChain.lua) has the area under the reagents, and its own totals: the panel and
+	-- its docked window step aside while it shows
+	if CP.Chain and CP.Chain:IsShowing() then
+		p:Hide()
+		if p.cpDock then p.cpDock:Hide() end
+		return
+	end
 
 	local eco = CP.Calc:Get(recipeInfo.recipeID)
 	p.cpEco = eco
@@ -1217,7 +1211,6 @@ function UI:UpdateDetail(form, recipeInfo)
 	end
 
 	p.SortCheck:SetChecked(CP.settings.sortByProfit and true or false)
-	p.CraftCheck:SetChecked(CP.settings.craftIntermediates and true or false)
 	p.VendorCheck:SetChecked(CP.settings.netBasis == "vendor")
 end
 

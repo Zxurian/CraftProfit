@@ -1,11 +1,14 @@
 -- CraftProfit :: Shopping
--- A shopping list of recipes to craft. "Shop" in the profit panel adds the selected recipe (times the
+-- A shopping list of recipes to craft. "Add to S-List" in the profit panel adds the selected recipe (times the
 -- craft count in Blizzard's quantity box); at the Auction House a side panel lists every reagent the
 -- list needs, how many you already have (bags + bank) and what the rest costs at the scanned listings.
 -- "Search all" puts every missing reagent into the AH's own results list in one search (like Blizzard's
 -- Favorites); clicking a row searches just that item.
 -- Stored account-wide in CraftProfitDB.shopping = { [recipeID] = { n = crafts, name = recipe name } }, so a
--- bank alt can buy for the crafter.
+-- bank alt can buy for the crafter. An entry added from the Craft Chain tab (CraftChain.lua) also has
+-- chain = { [itemID] = units per craft } and chainV = { [itemID] = true } (bought from a vendor): the cheapest
+-- chain's raw materials are listed for it instead of the recipe's own reagents. Whichever way a recipe was
+-- added last decides which of the two is listed for it.
 -- AH purchases go to the mailbox, so they count as "in the mail" until collected: each recorded purchase
 -- (Scanner's PURCHASE_RECORDED) adds to CraftProfitDB.shoppingMail[charKey][itemID], and whenever the inbox
 -- is open the count is replaced by what the inbox actually holds.
@@ -74,9 +77,36 @@ function Shop:Add(recipeID, crafts, name)
 	local e = list[recipeID] or { n = 0 }
 	e.n = e.n + crafts
 	e.name = name or e.name
+	e.chain, e.chainV = nil, nil -- added the plain way last: the recipe's own reagents are listed
 	list[recipeID] = e
 	CP:Fire("SHOPPING_CHANGED")
 	return e.n
+end
+
+-- Adds `crafts` crafts of a recipe from the Craft Chain tab. raw = { { itemID, qty, vendor }, ... }: the cheapest
+-- chain's raw materials for those crafts. They are kept per craft, so the list follows the entry's craft count.
+function Shop:AddChain(recipeID, crafts, name, raw)
+	if not recipeID then return end
+	crafts = math.max(1, math.floor(tonumber(crafts) or 1))
+	local list = List()
+	local e = list[recipeID] or { n = 0 }
+	e.n = e.n + crafts
+	e.name = name or e.name
+	e.chain, e.chainV = {}, {}
+	for _, r in ipairs(raw or {}) do
+		if r.itemID and (r.qty or 0) > 0 then
+			e.chain[r.itemID] = (e.chain[r.itemID] or 0) + r.qty / crafts
+			if r.vendor then e.chainV[r.itemID] = true end
+		end
+	end
+	list[recipeID] = e
+	CP:Fire("SHOPPING_CHANGED")
+	return e.n
+end
+
+function Shop:IsChain(recipeID)
+	local e = List()[recipeID]
+	return e ~= nil and e.chain ~= nil
 end
 
 function Shop:Remove(recipeID)
@@ -101,7 +131,7 @@ end
 function Shop:Recipes()
 	local out = {}
 	for recipeID, e in pairs(List()) do
-		out[#out + 1] = { recipeID = recipeID, n = e.n, name = e.name or ("Recipe " .. recipeID) }
+		out[#out + 1] = { recipeID = recipeID, n = e.n, name = e.name or ("Recipe " .. recipeID), chain = e.chain ~= nil }
 	end
 	table.sort(out, function(a, b) return a.name < b.name end)
 	return out
@@ -138,9 +168,17 @@ function Shop:Items()
 		return it
 	end
 	for recipeID, e in pairs(List()) do
-		local eco = CP.Calc and CP.Calc:Get(recipeID)
-		for _, r in ipairs(eco and eco.reagents or {}) do
-			if r.itemID and not r.isCurrency then Need(r.itemID, (r.qty or 1) * e.n, r) end
+		if e.chain then
+			-- from the Craft Chain tab: the cheapest chain's raw materials, nothing crafted in between
+			for itemID, per in pairs(e.chain) do
+				local qty = math.ceil(per * e.n - 1e-6)
+				if qty > 0 then Need(itemID, qty, { kind = (e.chainV and e.chainV[itemID]) and "vendor" or "ah" }) end
+			end
+		else
+			local eco = CP.Calc and CP.Calc:Get(recipeID)
+			for _, r in ipairs(eco and eco.reagents or {}) do
+				if r.itemID and not r.isCurrency then Need(r.itemID, (r.qty or 1) * e.n, r) end
+			end
 		end
 	end
 	-- crafted reagents: the crafts still to make, and their reagents. A need that grows later (the same item
@@ -407,7 +445,8 @@ local function CreateHeader(area, i, x, w)
 	return h
 end
 
-local function CreateRow(area, i, x, w)
+-- kind: "ah" (docked to the Auction House: rows search) or "prof" (next to the profession window: view only)
+local function CreateRow(area, i, x, w, kind)
 	local row = CreateFrame("Button", nil, area)
 	row:SetHeight(ROW_H)
 	local y = -HEADER_H - 3 - (i - 1) * ROW_H
@@ -440,7 +479,7 @@ local function CreateRow(area, i, x, w)
 	row.Have, row.Need, row.Cost = Cell(2), Cell(3), Cell(4)
 
 	row:SetScript("OnClick", function(self)
-		if self.item and not self.item.vendor and not self.item.craft then Shop:Search(self.item.itemID) end
+		if kind == "ah" and self.item and not self.item.vendor and not self.item.craft then Shop:Search(self.item.itemID) end
 	end)
 	row:SetScript("OnEnter", function(self)
 		local it = self.item
@@ -456,8 +495,10 @@ local function CreateRow(area, i, x, w)
 				it.missing, it.missing == 1 and "is" or "are", it.crafts, it.crafts == 1 and "" or "s"), 0.6, 0.6, 0.6, true)
 		elseif it.vendor then
 			GameTooltip:AddLine("Sold by a vendor: buy it there.", 0.6, 0.6, 0.6, true)
-		elseif it.missing > 0 then
+		elseif it.missing > 0 and kind == "ah" then
 			GameTooltip:AddLine("Click to search the Auction House for this item.", 1, 0.82, 0, true)
+		elseif it.missing > 0 then
+			GameTooltip:AddLine("Buy it at the Auction House.", 0.6, 0.6, 0.6, true)
 		end
 		GameTooltip:Show()
 	end)
@@ -482,6 +523,9 @@ local function RecipeLine(f, i)
 		if not self.recipeID then return end
 		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
 		GameTooltip:AddLine(self.label or "")
+		if self.chain then
+			GameTooltip:AddLine("Added from the Craft Chain tab: the cheapest chain's raw materials are listed for it.", 1, 1, 1, true)
+		end
 		GameTooltip:AddLine("Click to take this recipe off the list.", 1, 0.82, 0)
 		GameTooltip:Show()
 	end)
@@ -500,17 +544,21 @@ local function Tip(owner, title, text)
 	owner:SetScript("OnLeave", GameTooltip_Hide)
 end
 
-local function CreateWindow()
-	local ah = AuctionHouseFrame
-	if Shop.frame or not ah then return Shop.frame end
-	local name = "CraftProfitShoppingFrame"
+-- kind "ah": docked to the Auction House (Shop.frame). kind "prof": the same window to the right of the
+-- profession window (Shop.pframe), opened with its Shopping List button; no searching there.
+local function CreateWindow(kind)
+	local prof = kind == "prof"
+	local host = prof and ProfessionsFrame or AuctionHouseFrame
+	local key = prof and "pframe" or "frame"
+	if Shop[key] or not host then return Shop[key] end
+	local name = prof and "CraftProfitShoppingProfFrame" or "CraftProfitShoppingFrame"
 	local f
 	for _, template in ipairs({ "PortraitFrameTemplate", "ButtonFrameTemplate", "BasicFrameTemplateWithInset" }) do
-		local ok, frame = pcall(CreateFrame, "Frame", name, ah, template)
+		local ok, frame = pcall(CreateFrame, "Frame", name, host, template)
 		if ok and frame then f = frame break end
 	end
 	if not f then
-		f = CreateFrame("Frame", name, ah, BackdropTemplateMixin and "BackdropTemplate" or nil)
+		f = CreateFrame("Frame", name, host, BackdropTemplateMixin and "BackdropTemplate" or nil)
 		if f.SetBackdrop then
 			f:SetBackdrop({
 				bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
@@ -528,8 +576,13 @@ local function CreateWindow()
 	if f.Inset and f.Inset.Hide then f.Inset:Hide() end
 	local height = -LIST_TOP + HEADER_H + ROWS * ROW_H + 8 + FOOTER_H
 	f:SetSize(WIDTH, height)
-	f:SetPoint("TOPLEFT", ah, "TOPRIGHT", 4, 0)
+	if prof then
+		Shop:PlaceProfWindow(f)
+	else
+		f:SetPoint("TOPLEFT", host, "TOPRIGHT", 4, 0)
+	end
 	f:EnableMouse(true)
+	f.cpKind = kind
 	local title = "Shopping list"
 	if f.SetTitle then pcall(f.SetTitle, f, title) elseif f.TitleText then f.TitleText:SetText(title) end
 	local portrait = (f.PortraitContainer and f.PortraitContainer.portrait) or f.portrait
@@ -540,7 +593,11 @@ local function CreateWindow()
 	end
 	f.cpX0 = portrait and 64 or 14
 	if f.CloseButton then
-		f.CloseButton:SetScript("OnClick", function() Shop.hidden = true; f:Hide(); Shop:UpdateToggle() end)
+		f.CloseButton:SetScript("OnClick", function()
+			if prof then Shop.profOpen = false else Shop.hidden = true end
+			f:Hide()
+			Shop:UpdateToggle()
+		end)
 	end
 
 	-- recipes on the list next to the portrait; click one to take it off
@@ -570,10 +627,10 @@ local function CreateWindow()
 	f.Columns = {}
 	for i = 1, #COLS do f.Columns[i] = CreateHeader(area, i, x[i], w[i]) end
 	f.Rows = {}
-	for i = 1, ROWS do f.Rows[i] = CreateRow(area, i, x, w) end
+	for i = 1, ROWS do f.Rows[i] = CreateRow(area, i, x, w, kind) end
 	f.offset = 0
 	if f.EnableMouseWheel then f:EnableMouseWheel(true) end
-	f:SetScript("OnMouseWheel", function(_, delta) Shop:Scroll(-delta * 3) end)
+	f:SetScript("OnMouseWheel", function(self, delta) Shop:Scroll(-delta * 3, self) end)
 
 	-- footer: what is left to buy, then the buttons along the bottom like the AH's own
 	f.Total = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
@@ -582,12 +639,17 @@ local function CreateWindow()
 	f.Total:SetJustifyH("LEFT")
 	Try(f.Total, "SetWordWrap", false)
 
-	f.SearchAll = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-	f.SearchAll:SetSize(120, 22)
-	f.SearchAll:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 10, 8)
-	f.SearchAll:SetText("Search all")
-	f.SearchAll:SetScript("OnClick", function() Shop:SearchAll() end)
-	Tip(f.SearchAll, "Search all", "Shows every reagent you still need in the Auction House results, in one search. Click a result to buy it, then go back to the list. Click a row here to search just that item.")
+	if not prof then
+		f.SearchAll = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+		f.SearchAll:SetSize(120, 22)
+		f.SearchAll:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 10, 8)
+		f.SearchAll:SetText("Search all")
+		f.SearchAll:SetScript("OnClick", function() Shop:SearchAll() end)
+		Tip(f.SearchAll, "Search all", "Shows every reagent you still need in the Auction House results, in one search. Click a result to buy it, then go back to the list. Click a row here to search just that item.")
+	else
+		-- shown again with the profession window: bags may have changed while it was closed
+		f:SetScript("OnShow", function() Shop:Refresh() end)
+	end
 
 	f.ClearButton = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
 	f.ClearButton:SetSize(90, 22)
@@ -596,12 +658,12 @@ local function CreateWindow()
 	f.ClearButton:SetScript("OnClick", function() Shop:Clear() end)
 	Tip(f.ClearButton, "Clear list", "Takes every recipe off the shopping list.")
 
-	Shop.frame = f
+	Shop[key] = f
 	return f
 end
 
-function Shop:Scroll(delta)
-	local f = self.frame
+function Shop:Scroll(delta, f)
+	f = f or self.frame
 	if not f then return end
 	local maxOffset = math.max(0, (f.itemCount or 0) - ROWS)
 	f.offset = math.min(maxOffset, math.max(0, (f.offset or 0) + delta))
@@ -614,22 +676,13 @@ local function CostText(it)
 		return Color(C.profit, "done")
 	end
 	if it.craft then return Color(C.label, string.format("craft %dx", it.crafts)) end
-	if it.vendor then return Color(C.muted, "vendor ") .. (it.cost and CP:FormatMoney(it.cost) or "") end
+	if it.vendor then return it.cost and CP:FormatMoney(it.cost) or Color(C.muted, "no price") end -- the Vendor heading says where
 	if it.cost then return CP:FormatMoney(it.cost) end
 	return Color(C.muted, "no price")
 end
 
-function Shop:Refresh()
-	local f = self.frame
-	if not f then return end
-	local recipes = self:Recipes()
-	if #recipes == 0 or self.hidden then
-		f:Hide()
-		self:UpdateToggle()
-		return
-	end
-	f:Show()
-
+-- Fills one window (the AH one or the profession one) from the list.
+local function Draw(f, recipes, items)
 	-- recipe lines (the last one says how many more when they do not all fit)
 	for i = 1, RECIPE_LINES do
 		local b = RecipeLine(f, i)
@@ -639,27 +692,56 @@ function Shop:Refresh()
 			b.Text:SetText(Color(C.muted, string.format("+%d more recipes (/cf shop)", #recipes - RECIPE_LINES + 1)))
 			b:Show()
 		elseif r then
-			b.recipeID, b.label = r.recipeID, r.n .. "x " .. r.name
-			b.Text:SetText(Color(C.body, r.n .. "x ") .. Color(C.gold, r.name) .. "  " .. Color(C.muted, "\195\151"))
+			b.recipeID, b.label, b.chain = r.recipeID, r.n .. "x " .. r.name .. (r.chain and " (chain)" or ""), r.chain
+			b.Text:SetText(Color(C.body, r.n .. "x ") .. Color(C.gold, r.name) .. (r.chain and Color(C.label, " (chain)") or "")
+				.. "  " .. Color(C.muted, "\195\151"))
 			b:Show()
 		else
-			b.recipeID = nil
+			b.recipeID, b.chain = nil, nil
 			b:Hide()
 		end
 	end
 
-	-- reagent rows
-	local items = self:Items()
-	f.itemCount = #items
-	f.offset = math.min(f.offset or 0, math.max(0, #items - ROWS))
+	-- reagent rows, in sections: Auction House, then Vendor, then the ones already bought. Items() already
+	-- sorts them that way; a heading row starts each section when there is more than one. Reagents you craft
+	-- are left out: the list is what to buy, and their reagents are on it in their place.
+	local function Section(it)
+		if it.missing == 0 then return "Done" end
+		return it.vendor and "Vendor" or "Auction House"
+	end
+	local shown = {}
+	for _, it in ipairs(items) do
+		if not (it.craft or it.craftRecipeID) then shown[#shown + 1] = it end
+	end
+	local sections, last = 0, nil
+	for _, it in ipairs(shown) do
+		local sec = Section(it)
+		if sec ~= last then sections, last = sections + 1, sec end
+	end
+	local lines = {}
+	last = nil
+	for _, it in ipairs(shown) do
+		local sec = Section(it)
+		if sections > 1 and sec ~= last then lines[#lines + 1] = { header = sec } end
+		last = sec
+		lines[#lines + 1] = it
+	end
+	f.itemCount = #lines
+	f.offset = math.min(f.offset or 0, math.max(0, #lines - ROWS))
 	for i, row in ipairs(f.Rows) do
-		local it = items[i + f.offset]
-		row.item = it
+		local it = lines[i + f.offset]
+		row.item = (it and not it.header) and it or nil
 		row:SetShown(it ~= nil)
-		if it then
+		if it and it.header then
+			row.Icon:SetTexture(nil)
+			row.Name:SetText(Color(C.gold, it.header))
+			row.Have:SetText("")
+			row.Need:SetText("")
+			row.Cost:SetText("")
+		elseif it then
 			row.Icon:SetTexture(ItemIcon(it.itemID))
 			local done = it.missing == 0
-			local nameColor = done and C.gray or (it.itemID == self.lastSearched and C.gold or C.body)
+			local nameColor = done and C.gray or (it.itemID == Shop.lastSearched and C.gold or C.body)
 			row.Name:SetText(Color(nameColor, it.name))
 			local have = it.have + it.mail
 			row.Have:SetText(Color(done and C.profit or C.body, tostring(have)))
@@ -668,14 +750,37 @@ function Shop:Refresh()
 		end
 	end
 
-	local total, complete = self:TotalCost(items)
-	local todo = #self:ToBuy(items)
-	if todo == 0 and total == 0 then
+	local total, complete = Shop:TotalCost(items)
+	local todo = #Shop:ToBuy(items)
+	if #recipes == 0 then
+		f.Total:SetText(Color(C.muted, "The list is empty. Add recipes with Add to S-List."))
+	elseif todo == 0 and total == 0 then
 		f.Total:SetText(Color(C.profit, "You have everything on the list."))
 	else
-		f.Total:SetText(Color(C.label, "Still to buy  ") .. CP:FormatMoney(total) .. (complete and "" or Color(C.muted, "  + unpriced")))
+		local vendorTotal = 0
+		for _, it in ipairs(items) do
+			if it.missing > 0 and it.vendor and not it.craft and it.cost then vendorTotal = vendorTotal + it.cost end
+		end
+		local text = Color(C.label, "Still to buy  ") .. CP:FormatMoney(total) .. (complete and "" or Color(C.muted, "  + unpriced"))
+		if vendorTotal > 0 then text = text .. Color(C.muted, "  (vendor " .. CP:FormatMoney(vendorTotal) .. ")") end
+		f.Total:SetText(text)
 	end
-	f.SearchAll:SetEnabled(todo > 0)
+	if f.SearchAll then f.SearchAll:SetEnabled(todo > 0) end
+	f.ClearButton:SetEnabled(#recipes > 0)
+end
+
+function Shop:Refresh()
+	local recipes = self:Recipes()
+	local f, p = self.frame, self.pframe
+	local showAH = f and #recipes > 0 and not self.hidden
+	local showProf = p and self.profOpen and ProfessionsFrame and ProfessionsFrame:IsShown()
+	if f and not showAH then f:Hide() end
+	if p and not showProf then p:Hide() end
+	if showAH or showProf then
+		local items = self:Items()
+		if showAH then f:Show(); Draw(f, recipes, items) end
+		if showProf then p:Show(); self:PlaceProfWindow(p); Draw(p, recipes, items) end
+	end
 	self:UpdateToggle()
 end
 
@@ -712,8 +817,55 @@ function Shop:UpdateToggle()
 	self.toggle:SetShown(#self:Recipes() > 0)
 end
 
+-- The profession-side window: right of the profession window, clear of its side tabs and of the CraftProfit
+-- window when that is docked on the right, and drawn above all of them (the side tabs and the docked window
+-- sit at high frame levels and showed through).
+local function Bounds(frame)
+	if not (frame and type(frame.IsShown) == "function" and frame:IsShown() and frame.GetRight) then return nil end
+	return frame:GetRight(), frame:GetFrameLevel()
+end
+
+function Shop:PlaceProfWindow(f)
+	local outer = ProfessionsFrame
+	if not (f and outer) then return end
+	local anchor, x = outer, 4
+	local outerRight = outer:GetRight()
+	local top = outer:GetFrameLevel() or 0
+	if outer.NineSlice and outer.NineSlice.GetFrameLevel then top = math.max(top, outer.NineSlice:GetFrameLevel()) end
+	local tabsRight
+	for _, tab in ipairs(type(outer.rightProfessionTabs) == "table" and outer.rightProfessionTabs or {}) do
+		local right, level = Bounds(tab)
+		if right then
+			if not tabsRight or right > tabsRight then tabsRight = right end
+			top = math.max(top, level or 0)
+		end
+	end
+	-- the window is a child of the profession window, so both measure in the same units
+	if outerRight and tabsRight and tabsRight > outerRight then x = tabsRight - outerRight + 4 end
+	-- the CraftProfit window docked to the right of the profession window: go right of it
+	local form = outer.CraftingPage and outer.CraftingPage.SchematicForm
+	local dock = form and form.cpPanel and form.cpPanel.cpDock
+	local dockRight, dockLevel = Bounds(dock)
+	if dockRight and outerRight and dock:GetLeft() and dock:GetLeft() >= outerRight - 2 then
+		anchor, x = dock, 4
+		top = math.max(top, dockLevel or 0)
+	elseif dockLevel then
+		top = math.max(top, dockLevel)
+	end
+	f:ClearAllPoints()
+	f:SetPoint("TOPLEFT", anchor, "TOPRIGHT", x, 0)
+	if f:GetFrameLevel() <= top + 10 then f:SetFrameLevel(top + 20) end
+	f:Raise()
+end
+
+function Shop:ToggleProfWindow()
+	if not CreateWindow("prof") then return end
+	self.profOpen = not self.profOpen
+	self:Refresh()
+end
+
 function Shop:OnAuctionHouseShow()
-	if not CreateWindow() then return end
+	if not CreateWindow("ah") then return end
 	self.hidden = false
 	self:Refresh()
 end
@@ -785,14 +937,19 @@ CP:RegisterEvent("AUCTION_HOUSE_SHOW", function()
 	HookDisplayMode()
 	Shop:OnAuctionHouseShow()
 end)
+local function AnyShown()
+	return (Shop.frame and Shop.frame:IsShown()) or (Shop.pframe and Shop.pframe:IsShown())
+end
 CP:RegisterEvent("BAG_UPDATE_DELAYED", function()
-	if Shop.frame and Shop.frame:IsShown() then Shop:Refresh() end
+	if AnyShown() then Shop:Refresh() end
 	NeedLineSoon()
 end)
 CP:On("SHOPPING_CHANGED", function()
-	if Shop.frame and AuctionHouseFrame and AuctionHouseFrame:IsShown() then Shop:Refresh() end
+	if (Shop.frame and AuctionHouseFrame and AuctionHouseFrame:IsShown()) or (Shop.pframe and Shop.pframe:IsShown()) then
+		Shop:Refresh()
+	end
 	NeedLineSoon()
 end)
 CP:On("PRICES_UPDATED", function()
-	if Shop.frame and Shop.frame:IsShown() then Shop:Refresh() end
+	if AnyShown() then Shop:Refresh() end
 end)

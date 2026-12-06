@@ -105,7 +105,10 @@ end
 -- list, or a function when it depends on the client), percent (a dropdown of whole percents, stored as a
 -- fraction). sub: an option of the line above it, indented. parent: greyed out while that setting is off.
 -- enabled: greyed out while it returns false. shown: the row is left out (the rows below move up) while it
--- returns false.
+-- returns false. A check can keep its value elsewhere than one setting: get() returns it, set(value) stores it
+-- (key then only names the row). note: a function returning a short grey text shown right of the control,
+-- read each time the page is refreshed. tooltipExtra: a function returning more tooltip lines ({ text, r, g, b }
+-- or plain strings).
 function Options:Spec()
 	local spec = {}
 	local function Add(t) spec[#spec + 1] = t end
@@ -172,6 +175,26 @@ function Options:Spec()
 	Add({ kind = "check", key = "showReagentPrices", label = "Reagent prices in recipe details", tooltip = "Show unit price and line total under each reagent." })
 	Add({ kind = "check", key = "trainerTags", label = "Profit tags at trainers",
 		tooltip = "Show each recipe's profit in the trainer window, so you can see which recipes are worth learning first. The tooltip adds the breakdown and how many crafts pay back the training cost." })
+	Add({ kind = "check", key = "chainTab", label = "Craft Chain tab",
+		tooltip = "Craft and Craft Chain tabs in the recipe details. Craft Chain shows the whole tree of reagents you (or your other characters) can craft, what each costs to buy or to craft, the raw materials the cheapest chain buys and its profit. The window always opens on Craft. /cf chain" })
+	Add({ kind = "choice", key = "chainTabs", label = "Tabs sit", sub = true, parent = "chainTab",
+		tooltip = "Where the Craft / Craft Chain tabs go in the recipe details. /cf chain below | inside",
+		choices = { { "below", "Bottom left, by Track Recipe" }, { "inside", "Top right of the recipe" } } })
+
+	-- Craft Chain (CraftChain.lua): which professions of the account's other characters count as craftable
+	local Chain = CP.Chain
+	if Chain and Chain.ProfessionList then
+		Add({ kind = "header", label = "Other Professions to Include" })
+		for _, prof in ipairs(Chain:ProfessionList()) do
+			local id, name = prof[1], prof[2]
+			Add({ kind = "check", key = "chainProf" .. id, label = name,
+				get = function() return Chain:Ticked(id) end,
+				set = function(v) Chain:SetTicked(id, v) end,
+				note = function() return Chain:CharsText(id, 44) end,
+				tooltip = "Recipes your other characters know in " .. name .. " count as craftable on the Craft Chain tab. This character's own recipes always count. A character's own professions are ticked when they log in, unless you untick them.",
+				tooltipExtra = function() return Chain:CharsTooltip(id) end })
+		end
+	end
 
 	Add({ kind = "header", label = "Auction House" })
 	Add({ kind = "check", key = "scanButton", label = "Scan button in the Auction House", tooltip = "Show the CraftProfit Scan button next to the money display in the Auction House." })
@@ -248,6 +271,16 @@ local function ShowTip(owner, item)
 	GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
 	GameTooltip:AddLine(item.label, 1, 1, 1)
 	if item.tooltip then GameTooltip:AddLine(item.tooltip, 1, 0.82, 0, true) end
+	if type(item.tooltipExtra) == "function" then
+		local ok, lines = pcall(item.tooltipExtra)
+		for _, l in ipairs(ok and type(lines) == "table" and lines or {}) do
+			if type(l) == "table" then
+				GameTooltip:AddLine(l[1], l[2] or 1, l[3] or 1, l[4] or 1, true)
+			else
+				GameTooltip:AddLine(tostring(l), 1, 1, 1, true)
+			end
+		end
+	end
 	GameTooltip:Show()
 end
 
@@ -386,8 +419,15 @@ function Options:Build(parent)
 			if item.kind == "check" then
 				control = Checkbox(row)
 				control:SetPoint("LEFT", row, "LEFT", CONTROL_X, 0)
-				control:SetScript("OnClick", function(self) Options:Set(item.key, self:GetChecked() and true or false, item.onSet) end)
-				control.cpUpdate = function(self) self:SetChecked(CP.settings[item.key] and true or false) end
+				control:SetScript("OnClick", function(self)
+					local v = self:GetChecked() and true or false
+					if item.set then item.set(v) else Options:Set(item.key, v, item.onSet) end
+				end)
+				control.cpUpdate = function(self)
+					local v
+					if item.get then v = item.get() else v = CP.settings[item.key] end
+					self:SetChecked(v and true or false)
+				end
 			else
 				control = Dropdown(row, item)
 				-- left edge in line with the checkboxes
@@ -396,6 +436,15 @@ function Options:Build(parent)
 			Call(control, "HookScript", "OnEnter", function(self) Enter(self) end)
 			Call(control, "HookScript", "OnLeave", GameTooltip_Hide)
 			local c = { item = item, frame = control, label = label, row = row }
+			if item.note then
+				-- grey text right of the control (Craft Chain: which characters have the profession)
+				local note = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+				note:SetPoint("LEFT", row, "LEFT", CONTROL_X + 36, 0)
+				note:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+				note:SetJustifyH("LEFT")
+				Call(note, "SetWordWrap", false)
+				c.note = note
+			end
 			controls[#controls + 1] = c
 			elements[#elements + 1] = { control = c }
 		end
@@ -433,6 +482,10 @@ function Options:Build(parent)
 		for _, c in ipairs(controls) do
 			if c.row:IsShown() then
 				c.frame:cpUpdate()
+				if c.note then
+					local ok, text = pcall(c.item.note)
+					c.note:SetText(ok and text or "")
+				end
 				local on = Options:IsEnabled(c.item)
 				c.frame:SetEnabled(on)
 				c.label:SetFontObject(on and "GameFontNormal" or "GameFontDisable")

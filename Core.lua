@@ -30,6 +30,10 @@ CP.defaults = {
 	profitableOnly = false,       -- profession list shows only recipes with a craft profit above zero
 	craftIntermediates = false,   -- price reagents you can craft (learned recipe) at their own craft cost
 	craftOnlyWhenCheaper = true,  -- ...but only when that beats the buy price
+	chainTab = true,              -- Craft / Craft Chain tabs in the recipe details (CraftChain.lua)
+	chainTabs = "below",          -- where those tabs sit: below (bottom left, by Track Recipe) | inside (top right)
+	chainProfs = {},              -- professionID -> true (ticked) | false (unticked by the player): other characters'
+	                              -- recipes of that profession count as craftable in Craft Chain
 	scanButton = true,
 	tsmSale = "DBMarket",
 	tsmCost = "min(DBMarket, VendorBuy)",
@@ -160,8 +164,18 @@ end)
 
 local function ApplyDefaults(tbl, defaults)
 	for k, v in pairs(defaults) do
-		if tbl[k] == nil then tbl[k] = v end
+		if tbl[k] == nil then
+			-- a table default gets a copy of its own, so writing the setting never changes the default
+			if type(v) == "table" then
+				local copy = {}
+				for k2, v2 in pairs(v) do copy[k2] = v2 end
+				v = copy
+			end
+			tbl[k] = v
+		end
 	end
+	if type(tbl.chainProfs) ~= "table" then tbl.chainProfs = {} end
+	if tbl.chainTabs ~= nil and tbl.chainTabs ~= "below" and tbl.chainTabs ~= "inside" then tbl.chainTabs = "below" end
 	-- netBasis briefly had a third value ("best") in a test build
 	if tbl.netBasis ~= nil and tbl.netBasis ~= "ah" and tbl.netBasis ~= "vendor" then tbl.netBasis = "ah" end
 	if tbl.panelDock ~= nil and tbl.panelDock ~= "below" and tbl.panelDock ~= "right" then tbl.panelDock = "below" end
@@ -214,6 +228,9 @@ local function InitDB()
 	db.recipeCache = db.recipeCache or {} -- recipeID -> compact schematic, so costs work before a profession is opened
 	db.learned = db.learned or {}   -- charKey -> { recipeID = true } learned recipes seen on that character
 	db.realms = db.realms or {}     -- realmKey -> { prices, history, ladders, mv, purchases, lastScan }
+	db.recipeProf = db.recipeProf or {} -- recipeID -> professionID it belongs to (CraftChain.lua)
+	db.charProfs = db.charProfs or {}   -- charKey -> { professionID = true } professions of each character
+	db.profNames = db.profNames or {}   -- professionID -> profession name as the client gave it
 	ApplyDefaults(db.settings, CP.defaults)
 	db.settings.masterChef = nil -- an option of test builds: Master Chef points are read from the legacy tree
 	CP.db = db
@@ -566,10 +583,18 @@ function CP:PackDB(db)
 	local out = { packed = PACK_VERSION, packedAt = now, version = db.version, settings = db.settings, realms = {}, learned = {},
 		shareImported = db.shareImported, shopping = db.shopping, shoppingMail = db.shoppingMail, blocked = db.blocked,
 		relay = db.relay, reports = db.reports, reportIds = db.reportIds, closes = db.closes, listGuard = db.listGuard,
-		legacyProbe = db.legacyProbe, probes = db.probes, recipeItems = db.recipeItems }
+		legacyProbe = db.legacyProbe, probes = db.probes, recipeItems = db.recipeItems, profNames = db.profNames, charProfs = {} }
 	local v = {}
 	for id, price in pairs(db.vendor or {}) do v[#v + 1] = Enc(id) .. "." .. Enc(price) end
 	out.vendor = Chunks(v)
+	local rp = {}
+	for id, prof in pairs(db.recipeProf or {}) do rp[#rp + 1] = Enc(id) .. "." .. Enc(prof) end
+	out.recipeProf = Chunks(rp)
+	for char, set in pairs(db.charProfs or {}) do
+		local ids = {}
+		for id in pairs(set) do ids[#ids + 1] = Enc(id) end
+		out.charProfs[char] = table.concat(ids, ",")
+	end
 	for char, set in pairs(db.learned or {}) do
 		local ids = {}
 		for id in pairs(set) do ids[#ids + 1] = Enc(id) end
@@ -651,7 +676,16 @@ function CP:UnpackDB(p)
 	local db = { version = p.version, settings = p.settings or {}, vendor = {}, learned = {}, recipeCache = {}, realms = {},
 		shareImported = p.shareImported, shopping = p.shopping, shoppingMail = p.shoppingMail, blocked = p.blocked,
 		relay = p.relay, reports = p.reports, reportIds = p.reportIds, closes = p.closes, listGuard = p.listGuard,
-		legacyProbe = p.legacyProbe, probes = p.probes, recipeItems = p.recipeItems }
+		legacyProbe = p.legacyProbe, probes = p.probes, recipeItems = p.recipeItems, profNames = p.profNames or {},
+		recipeProf = {}, charProfs = {} }
+	Each(p.recipeProf, function(e)
+		local id, prof = e:match("^(%w+)%.(%w+)$")
+		if id then db.recipeProf[Dec(id)] = Dec(prof) end
+	end)
+	for char, s in pairs(p.charProfs or {}) do
+		db.charProfs[char] = {}
+		for id in string.gmatch(s, "[^,]+") do db.charProfs[char][Dec(id)] = true end
+	end
 	Each(p.vendor, function(e)
 		local id, price = e:match("^(%w+)%.(%w+)$")
 		if id then db.vendor[Dec(id)] = Dec(price) end
@@ -828,6 +862,11 @@ local function AdoptCraftProfitDB(loaded, provisional, reason)
 	for char, set in pairs(provisional.learned or {}) do
 		loaded.learned[char] = M.Union(loaded.learned[char] or {}, set)
 	end
+	-- Craft Chain's profession records (CraftChain.lua): this session's readings are the newer ones
+	loaded.recipeProf = M.Union(loaded.recipeProf or {}, provisional.recipeProf, true)
+	loaded.profNames = M.Union(loaded.profNames or {}, provisional.profNames, true)
+	loaded.charProfs = loaded.charProfs or {}
+	for char, set in pairs(provisional.charProfs or {}) do loaded.charProfs[char] = set end
 	loaded.realms = loaded.realms or {}
 	for key, realm in pairs(provisional.realms or {}) do
 		local into = loaded.realms[key]
@@ -1087,7 +1126,8 @@ local function PrintHelp()
 	CP:Print("  /cf basis min | market - sale price basis for own scans (market = depth value)")
 	CP:Print("  /cf options - open the settings panel")
 	CP:Print("  /cf tooltip - toggle the CraftProfit block in item tooltips")
-	CP:Print("  /cf shop [clear] - show (or empty) the AH shopping list; add recipes with Shop in the profit panel")
+	CP:Print("  /cf shop [clear] - show (or empty) the AH shopping list; add recipes with Add to S-List in the profit panel (chain entries are marked)")
+	CP:Print("  /cf chain [below | inside] - Craft Chain tabs on/off, or where they sit (bottom left by Track Recipe, or top right)")
 	CP:Print("  /cf share [import] - state of the old cross-character cache (import: merge what it still holds again)")
 	CP:Print("  /cf blocked [clear] - what was on screen when the game blocked an action and named CraftProfit")
 	CP:Print("  /cf report - toggle making, carrying and passing on reports of those blocks to the author")
@@ -1191,6 +1231,18 @@ local function HandleSlash(input)
 		else
 			CP:Print("usage: /cf dock below | right (now %s)", tostring(CP.settings.panelDock or "below"))
 		end
+	elseif cmd == "chain" then
+		local where = rest:lower()
+		if where == "below" or where == "inside" then
+			CP:SetSetting("chainTabs", where)
+			if not CP.settings.chainTab then CP:SetSetting("chainTab", true) end
+			CP:Print("Craft / Craft Chain tabs now sit %s", where == "below" and "bottom left in the recipe details, left of Track Recipe" or "top right in the recipe details")
+		elseif where == "" then
+			CP:SetSetting("chainTab", not CP.settings.chainTab)
+			CP:Print("Craft Chain tab %s", CP.settings.chainTab and "on" or "off")
+		else
+			CP:Print("usage: /cf chain [below | inside] (now %s, %s)", CP.settings.chainTab and "on" or "off", tostring(CP.settings.chainTabs))
+		end
 	elseif cmd == "unlearned" then
 		if CP.Unlearned then CP.Unlearned:Check(rest) end
 	elseif cmd == "legacy" then
@@ -1240,9 +1292,9 @@ local function HandleSlash(input)
 			shop:Clear()
 			CP:Print("Shopping list cleared.")
 		elseif shop:IsEmpty() then
-			CP:Print("The shopping list is empty. Select a recipe and click Shop in the profit panel.")
+			CP:Print("The shopping list is empty. Select a recipe and click Add to S-List in the profit panel or on the Craft Chain tab.")
 		else
-			for _, r in ipairs(shop:Recipes()) do CP:Print("  %dx %s", r.n, r.name) end
+			for _, r in ipairs(shop:Recipes()) do CP:Print("  %dx %s%s", r.n, r.name, r.chain and "  (chain)" or "") end
 			for _, it in ipairs(shop:Items()) do
 				CP:Print("    %s  %d / %d%s", it.name, it.have + it.mail, it.need, it.missing == 0 and "  done" or (it.craft and string.format("  (craft %dx)", it.crafts) or (it.vendor and "  (vendor)" or "")))
 			end
