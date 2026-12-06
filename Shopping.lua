@@ -141,10 +141,10 @@ function Shop:IsEmpty()
 	return next(List()) == nil
 end
 
--- Every reagent the list needs: { itemID, name, need, have, missing, vendor, craft, crafts, cost, costInfo },
+-- Every reagent the list needs: { itemID, name, need, have, missing, vendor, craft, crafts, cost },
 -- sorted with the items still to buy first (AH, then vendor, then the ones you craft), then by name. `cost` =
--- what `missing` costs at the scanned listings (nil without a price); vendor items are bought from a
--- merchant, not searched.
+-- what `missing` costs at the unit price the profession window shows (the chosen price source, or the vendor
+-- price; nil without a price); vendor items are bought from a merchant, not searched.
 -- A reagent the profit is worked out with as crafted by you ("Craft reagents", and cheaper that way) is not
 -- bought: what you already have of it counts first, and the reagents of the crafts still to make go on the
 -- list in its place (Copper Ore for Copper Bar), several levels down when those are crafted too. Its row
@@ -205,17 +205,16 @@ function Shop:Items()
 		end
 		if not changed then break end
 	end
-	local scanner = CP.Scanner
 	for _, it in ipairs(order) do
 		it.name = ItemName(it.itemID) or ("Item " .. it.itemID)
 		it.missing = math.max(0, it.need - it.have - it.mail)
 		it.craft = it.crafts > 0
 		if it.craft then
 			-- made, not bought: its reagents carry the cost
-		elseif it.missing > 0 and not it.vendor and scanner and scanner.GetBuyCost then
-			it.cost, _, it.costInfo = scanner:GetBuyCost(it.itemID, it.missing)
-		elseif it.missing > 0 and it.vendor and CP.Vendor and CP.Vendor.GetPrice then
-			local unit = CP.Vendor:GetPrice(it.itemID)
+		elseif it.missing > 0 then
+			-- the same unit price as the profession window's reagent lines (CP:GetReagentCost: the price source
+			-- picked in the options, or the vendor price), so both windows agree
+			local unit = CP:GetReagentCost(it.itemID)
 			it.cost = unit and unit * it.missing or nil
 		end
 	end

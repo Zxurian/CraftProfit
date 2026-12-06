@@ -388,8 +388,9 @@ local Build, BuildCraft
 -- One reagent line: `qty` of `itemID`, bought or crafted, whichever is cheaper.
 function Build(itemID, qty, stack, depth)
 	local n = { itemID = itemID, qty = qty, depth = depth }
-	local total, avg, kind = CP:GetReagentCostFor(itemID, qty)
-	if total then n.buyTotal, n.buyUnit, n.vendor = total, avg, kind == "vendor" end
+	-- the unit price the Craft tab uses (CP:GetReagentCost: the chosen price source, or the vendor price)
+	local unit, kind = CP:GetReagentCost(itemID)
+	if unit then n.buyTotal, n.buyUnit, n.vendor = unit * qty, unit, kind == "vendor" end
 	local list = Chain:Makers()[itemID]
 	if list then
 		n.who = list.chars
